@@ -235,24 +235,51 @@ export function useDownloader() {
       }
     }
 
-    // 按序写盘
+    /**
+     * 按序写盘。
+     *
+     * 非转封装路径的关键优化（解决流式下载卡死）：
+     * Chromium 的 FileSystemWritableFileStream.write() 虽然返回 Promise，
+     * 但底层在主线程做同步 IO 提交，单片阻塞 30~200ms。
+     * 原代码 while 循环里每片都 await writer.write()，连续 6 片 = 300~1200ms
+     * 主线程被占死，UI 渲染调度不出来。
+     *
+     * 改法：非转封装路径里，单片 write 不 await，推入 writePromises 数组，
+     * 循环结束后统一 await Promise.allSettled。
+     * Chromium 内部队列保证连续 write 的顺序不乱序（WritableStream 规范），
+     * 这样 flush 循环期间主线程零阻塞，所有 IO 调用已经投递出去后才统一等待。
+     *
+     * 转封装路径保持原串行逻辑：pushOnly() + flush() 是跨片同步操作，
+     * consecutiveTsPushes 累积依赖不能拆，暂不优化。
+     */
     const flush = async () => {
       if (!streamMode || !dir) return;
+
+      const writePromises: Promise<void>[] = [];
+      // detectFormat 缓存：单次 flush 内只跑一次，同一条 m3u8 分片格式固定
+      let cachedSegExt: string | null = null;
 
       while (pending.has(nextWrite)) {
         const data = pending.get(nextWrite)!;
         pending.delete(nextWrite);
 
-        const isTs = detectFormat(segments[nextWrite]?.url || '', data).ext === 'ts';
+        // 缓存 ext：首次跑 detectFormat，之后同 flush 内全复用
+        let isTs: boolean;
+        if (cachedSegExt === null) {
+          cachedSegExt = detectFormat(segments[nextWrite]?.url || '', data).ext;
+          isTs = cachedSegExt === 'ts';
+        } else {
+          isTs = cachedSegExt === 'ts';
+        }
+
         const doRemux = wantMp4 && isTs && data.byteLength > 0;
 
         if (doRemux) {
-          // TS→MP4 流式转封装：推迟一片 flush，上一片末帧被当前片首帧校正
+          // ===== 转封装分支：保持串行（跨片 consecutiveTsPushes 依赖不可拆）=====
           transmuxer ??= new TsToMp4Transmuxer(mp4DurationSeconds || undefined);
           transmuxer.pushOnly(data);
           consecutiveTsPushes++;
 
-          // 累计 2 片才 flush：上一片精确（被当前片首帧校正），当前片用分片内平均估算
           if (consecutiveTsPushes >= 2) {
             const chunks = transmuxer.flush();
             if (chunks.length === 0) {
@@ -269,7 +296,8 @@ export function useDownloader() {
             consecutiveTsPushes = 0;
           }
         } else {
-          // 非转封装分支：先 flush 之前缓冲的 TS 转封装数据（如果有）
+          // ===== 非转封装分支：单片 write 不 await，批量收集后统一等 =====
+          // 先 flush 之前缓冲的 TS 转封装数据（如果有，比如 wantMp4=true 但源是 fMP4 的混合场景）
           if (transmuxer && consecutiveTsPushes > 0) {
             const chunks = transmuxer.flush();
             if (!writer) writer = await createDirectoryWriter(dir, fileBase, 'mp4');
@@ -279,9 +307,10 @@ export function useDownloader() {
             consecutiveTsPushes = 0;
             transmuxer = null; // 切分支后不再转封装
           }
-          // fMP4 源 / 未开启转封装：直接按序写盘
+
+          // fMP4 源 / 未开启转封装：批量收集 write Promise
           if (!writer && data.byteLength > 0) {
-            const ext = detectFormat(segments[nextWrite]?.url || '', data).ext;
+            const ext = cachedSegExt ?? detectFormat(segments[nextWrite]?.url || '', data).ext;
             try {
               writer = await createDirectoryWriter(dir, fileBase, ext);
               activeWriters.set(task.id, writer);
@@ -296,10 +325,22 @@ export function useDownloader() {
           }
 
           if (writer && data.byteLength > 0) {
-            await writer.write(data);
+            // 关键：不 await！Chromium 内部队列保证写序，单片 30~200ms 阻塞不再卡死主线程
+            writePromises.push(writer.write(data));
           }
         }
         nextWrite++;
+      }
+
+      // 非转封装的批量 write 统一等（此时所有 IO 调用已投递，主线程只等 Chromium 完成）
+      if (writePromises.length > 0) {
+        const results = await Promise.allSettled(writePromises);
+        for (let i = 0; i < results.length; i++) {
+          const r = results[i]!;
+          if (r.status === 'rejected') {
+            throw new Error(`分片写盘失败 #${nextWrite - results.length + i}: ${(r.reason as Error).message}`);
+          }
+        }
       }
     };
 
