@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         秋云 M3U8 下载助手
 // @namespace    https://github.com/qiuqyCN/qiuyun-m3u8-downloader-nuxt
-// @version      1.0.7
+// @version      1.0.8
 // @description  自动检测网页 M3U8 视频并提供下载功能，配合秋云 M3U8 下载器使用
 // @author       Qiuyun
 // @match        *://*/*
@@ -65,9 +65,9 @@
                     display: flex;
                     flex-direction: column;
                     align-items: end;
-                    z-index: 999999999999999;
+                    z-index: 2147483647;
                 `;
-                (document.body || document.documentElement).appendChild(p);
+                document.documentElement.appendChild(p);
             }
             let mdiv = document.createElement("div");
             mdiv.innerText = text;
@@ -336,11 +336,25 @@
     const rootDiv = document.createElement("div");
     rootDiv.style = `
         position: fixed;
-        z-index: 9999999999999999;
+        z-index: 2147483647;
         opacity: 0.95;
     `;
     rootDiv.style.display = "none";
     document.documentElement.appendChild(rootDiv);
+
+    // 保证图标始终在最上层：
+    // 1) z-index 用 32 位整数上限 —— 原来写的 9999999999999999 超出范围，
+    //    部分浏览器会判为非法值，等于没设；
+    // 2) 同 z-index 时 DOM 中靠后的元素在上层，而不少站点会动态往 <html> 追加
+    //    全屏遮罩 / 播放器浮层，把自己插到我们后面。这里定期把自己挪回
+    //    <html> 的最后一个子节点（只调整 DOM 顺序，不改内联样式，不影响拖拽位置）。
+    const keepIconOnTop = () => {
+        const root = document.documentElement;
+        if (rootDiv.parentNode !== root || root.lastElementChild !== rootDiv) {
+            root.appendChild(rootDiv);
+        }
+    };
+    setInterval(keepIconOnTop, 2000);
 
     const shadowDOM = rootDiv.attachShadow({ mode: 'open' });
     const wrapper = document.createElement("div");

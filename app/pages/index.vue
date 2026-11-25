@@ -446,6 +446,9 @@
                   <p class="text-xs text-emerald-500/70 break-all" :title="task.dirName">
                     {{ task.savedToDirectory ? $t('home.tasks.savedChosen', { dir: task.dirName || $t('home.tasks.defaultDir') }) : $t('home.tasks.savedDefault') }}
                   </p>
+                  <span class="text-xs text-emerald-500/70 whitespace-nowrap">
+                    {{ $t('home.tasks.segments', { downloaded: task.segments.downloaded, total: task.segments.total }) }}
+                  </span>
                 </div>
               </div>
 
