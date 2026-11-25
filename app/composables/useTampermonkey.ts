@@ -133,10 +133,16 @@ export function useTampermonkey() {
     return text;
   }
 
+  /** 分片日志采样计数：逐片 console.log 在 DevTools 打开时会明显拖慢主线程 */
+  let segLogCount = 0;
+
   async function fetchSegment(url: string, signal?: AbortSignal): Promise<ArrayBuffer> {
     const buffer = await request(url, DEFAULT_TIMEOUT, response => response.arrayBuffer(), signal);
-    const firstByte = buffer.byteLength > 0 ? new Uint8Array(buffer)[0]!.toString(16) : 'n/a';
-    console.log(`[M3U8] fetchSegment: ${url.slice(-60)} => ${buffer.byteLength} bytes, 首字节: 0x${firstByte}`);
+    segLogCount++;
+    if (segLogCount <= 3 || segLogCount % 20 === 0) {
+      const firstByte = buffer.byteLength > 0 ? new Uint8Array(buffer)[0]!.toString(16) : 'n/a';
+      console.log(`[M3U8] 分片 #${segLogCount}: ${url.slice(-60)} => ${buffer.byteLength} bytes, 首字节: 0x${firstByte}`);
+    }
     return buffer;
   }
 

@@ -142,16 +142,30 @@ export function useDownloader() {
       console.log(`[M3U8] init segment: ${initSegmentData.byteLength} bytes, type=${ftyp} (应为 ftyp)`);
     }
 
-    // 预加载所有 key（去重缓存）
+    // 预加载所有 key（去重 + 有限并发）
+    // 原实现是串行 await：若每片一个独立 key URI（常见于带 token 的 CDN），
+    // 1000 片就要串行发 1000 次请求，下载开始前先卡几十秒、进度条纹丝不动。
     const keyCache = new Map<string, ArrayBuffer>();
-    for (const seg of segments) {
-      if (seg.encryption?.uri && !keyCache.has(seg.encryption.uri)) {
-        try {
-          keyCache.set(seg.encryption.uri, await fetchKey(seg.encryption.uri, signal));
-        } catch (e) {
-          console.error(`[M3U8] 加载密钥失败 ${seg.encryption.uri}:`, e);
+    const keyUris = [...new Set(
+      segments.map(s => s.encryption?.uri).filter((u): u is string => !!u)
+    )];
+    if (keyUris.length > 0) {
+      console.log(`[M3U8] 预加载 ${keyUris.length} 个密钥...`);
+      const KEY_CONCURRENCY = 6;
+      let keyCursor = 0;
+      const keyWorker = async () => {
+        while (keyCursor < keyUris.length) {
+          const uri = keyUris[keyCursor++]!;
+          try {
+            keyCache.set(uri, await fetchKey(uri, signal));
+          } catch (e) {
+            console.error(`[M3U8] 加载密钥失败 ${uri}:`, e);
+          }
         }
-      }
+      };
+      await Promise.all(
+        Array.from({ length: Math.min(KEY_CONCURRENCY, keyUris.length) }, keyWorker)
+      );
     }
 
     // ========== 保存方式：流式写盘 / 内存合并 ==========
@@ -201,7 +215,7 @@ export function useDownloader() {
 
     // 失败分片重试波：每轮将失败分片按序重新入队（流式模式下 flush 在缺口处等待，
     // 不会错位写入），全部波次耗尽后仍有失败 → 整任务判失败，不产出残缺文件
-    const MAX_RETRY_WAVES = 2;
+    const MAX_RETRY_WAVES = 3;
     let pendingWaveRetries: number[] = [];
     let wavesUsed = 0;
 
@@ -256,6 +270,18 @@ export function useDownloader() {
       if (!streamMode || !dir) return;
 
       const writePromises: Promise<void>[] = [];
+      // 写盘 Promise 攒到一定数量就排空一次，避免未 await 的写入在内存里无限堆积
+      const MAX_WRITE_BATCH = 8;
+      const drainWrites = async (): Promise<void> => {
+        if (writePromises.length === 0) return;
+        const batch = writePromises.splice(0, writePromises.length);
+        const results = await Promise.allSettled(batch);
+        for (const r of results) {
+          if (r.status === 'rejected') {
+            throw r.reason instanceof Error ? r.reason : new Error(String(r.reason));
+          }
+        }
+      };
       // detectFormat 缓存：单次 flush 内只跑一次，同一条 m3u8 分片格式固定
       let cachedSegExt: string | null = null;
 
@@ -325,23 +351,16 @@ export function useDownloader() {
           }
 
           if (writer && data.byteLength > 0) {
-            // 关键：不 await！Chromium 内部队列保证写序，单片 30~200ms 阻塞不再卡死主线程
+            // 关键：单片不 await！Chromium 内部队列保证写序，避免单片 30~200ms 阻塞主线程
             writePromises.push(writer.write(data));
+            if (writePromises.length >= MAX_WRITE_BATCH) await drainWrites();
           }
         }
         nextWrite++;
       }
 
       // 非转封装的批量 write 统一等（此时所有 IO 调用已投递，主线程只等 Chromium 完成）
-      if (writePromises.length > 0) {
-        const results = await Promise.allSettled(writePromises);
-        for (let i = 0; i < results.length; i++) {
-          const r = results[i]!;
-          if (r.status === 'rejected') {
-            throw new Error(`分片写盘失败 #${nextWrite - results.length + i}: ${(r.reason as Error).message}`);
-          }
-        }
-      }
+      await drainWrites();
     };
 
     /** 写盘失败时清理句柄并删除残缺文件，避免残留半成品 */
@@ -366,77 +385,129 @@ export function useDownloader() {
 
     console.log(`[M3U8] 共 ${segments.length} 个媒体分片开始下载...`);
 
-    while (
-      (queue.length > 0 || inProgress.size > 0) &&
-      !cancelledTaskIds.has(task.id) &&
-      !signal.aborted
-    ) {
-      // 暂停：停止派发新分片，已派发的请求自然完成即可
-      if (pausedTaskIds.has(task.id)) {
-        await delay(200);
-        continue;
-      }
+    // 进度心跳：即使单个分片耗时很长（大分片/慢源），UI 也每 500ms 刷新一次
+    const progressTicker = setInterval(() => {
+      updateProgress();
+      refresh();
+    }, 500);
 
+    // 无进展保护：连续多轮既派发不了新分片、又没有在途请求，说明卡在缺口上
+    let idleRounds = 0;
+
+    try {
       while (
-        inProgress.size < concurrency &&
-        queue.length > 0 &&
-        // 背压闸门（领先写盘位置不超过 maxBuffered）仅流式模式需要；
-        // 内存模式 nextWrite 恒为 0，套用此闸门会在派发 maxBuffered 片后永久关闭，
-        // 外层循环退化为纯微任务死循环，整页卡死
-        (!streamMode || queue[0]!.idx - nextWrite < maxBuffered)
+        (queue.length > 0 || inProgress.size > 0) &&
+        !cancelledTaskIds.has(task.id) &&
+        !signal.aborted
       ) {
-        const { seg, idx } = queue.shift()!;
+        // 暂停：停止派发新分片，已派发的请求自然完成即可
+        if (pausedTaskIds.has(task.id)) {
+          await delay(200);
+          continue;
+        }
 
-        const promise = downloadSegment(seg.url, options.maxRetries, signal)
-          .then(async (rawData) => {
-            let data = rawData;
-            if (seg.encryption) {
-              const iv = seg.encryption.ivBuffer;
-              const keyData = seg.encryption.uri ? keyCache.get(seg.encryption.uri) : undefined;
-              if (keyData && iv) {
-                data = await decryptAES128(data, keyData, iv);
+        let dispatched = 0;
+        while (inProgress.size < concurrency && queue.length > 0) {
+          // 背压闸门（领先写盘位置不超过 maxBuffered）仅流式模式需要；
+          // 内存模式 nextWrite 恒为 0，套用此闸门会在派发 maxBuffered 片后永久关闭
+          if (streamMode && queue[0]!.idx - nextWrite >= maxBuffered) break;
+
+          const { seg, idx } = queue.shift()!;
+          dispatched++;
+
+          const promise = downloadSegment(seg.url, options.maxRetries, signal)
+            .then(async (rawData) => {
+              let data = rawData;
+              if (seg.encryption) {
+                const iv = seg.encryption.ivBuffer;
+                const keyData = seg.encryption.uri ? keyCache.get(seg.encryption.uri) : undefined;
+                if (keyData && iv) {
+                  data = await decryptAES128(data, keyData, iv);
+                }
               }
+              commit(idx, data);
+              task.segments.downloaded++;
+              // 重试成功的分片移出失败名单，保证进度与终判准确
+              const fi = task.segments.failed.indexOf(idx);
+              if (fi !== -1) task.segments.failed.splice(fi, 1);
+              updateProgress();
+              throttledRefresh();
+            })
+            .catch((error) => {
+              // 取消导致的中止不计入失败
+              if (cancelledTaskIds.has(task.id) || signal.aborted) return;
+              console.error(`[M3U8] 分片#${idx} 下载失败:`, seg.url, error);
+              // 不提交空占位符（会让流式 flush 跳过缺口、留下永久坏段），
+              // 记录失败等待重试波重新入队
+              if (!task.segments.failed.includes(idx)) task.segments.failed.push(idx);
+              pendingWaveRetries.push(idx);
+              updateProgress();
+              throttledRefresh();
+            })
+            .finally(() => { inProgress.delete(promise); });
+
+          inProgress.add(promise);
+        }
+
+        if (inProgress.size > 0) {
+          await Promise.race(inProgress);
+        } else if (dispatched === 0) {
+          // 既派发不了、又没有任何在途请求 —— 唯一可能是缺口分片失败，写盘无法推进。
+          // 原实现在这里既不 await 也不退出，退化成微任务空转，主线程 100% 占用、页面直接卡死。
+          if (pendingWaveRetries.length > 0 && wavesUsed < MAX_RETRY_WAVES) {
+            wavesUsed++;
+            pendingWaveRetries.sort((a, b) => a - b);
+            // 插到队首：优先补上缺口，否则背压闸门会一直挡住后续分片
+            for (const i of [...pendingWaveRetries].reverse()) {
+              queue.unshift({ seg: segments[i]!, idx: i });
             }
-            commit(idx, data);
-            task.segments.downloaded++;
-            // 重试成功的分片移出失败名单，保证进度与终判准确
-            const fi = task.segments.failed.indexOf(idx);
-            if (fi !== -1) task.segments.failed.splice(fi, 1);
-            updateProgress();
-            throttledRefresh();
-          })
-          .catch((error) => {
-            // 取消导致的中止不计入失败
-            if (cancelledTaskIds.has(task.id) || signal.aborted) return;
-            console.error(`[M3U8] 分片#${idx} 下载失败:`, seg.url, error);
-            // 不再提交空占位符（会让流式 flush 跳过缺口、留下永久坏段），
-            // 而是记录失败等待重试波重新入队
-            if (!task.segments.failed.includes(idx)) task.segments.failed.push(idx);
-            pendingWaveRetries.push(idx);
-            updateProgress();
-            throttledRefresh();
-          })
-          .finally(() => { inProgress.delete(promise); });
+            console.log(`[M3U8] 第 ${wavesUsed}/${MAX_RETRY_WAVES} 轮重试 ${pendingWaveRetries.length} 个失败分片（优先补缺口）...`);
+            pendingWaveRetries = [];
+          } else {
+            await abortWriter();
+            task.status = 'error';
+            task.error = `分片 #${nextWrite + 1} 下载失败，无法继续写入后续分片，任务已终止`;
+            task.updatedAt = Date.now();
+            refresh();
+            console.error(`[M3U8] 无法越过分片 #${nextWrite} 的缺口，终止任务`);
+            return;
+          }
+          await delay(0);
+          continue;
+        }
 
-        inProgress.add(promise);
+        await safeFlush();
+
+        // 正常路径的重试波：主队列派发完且无在途请求
+        if (
+          queue.length === 0 &&
+          inProgress.size === 0 &&
+          pendingWaveRetries.length > 0 &&
+          wavesUsed < MAX_RETRY_WAVES
+        ) {
+          wavesUsed++;
+          pendingWaveRetries.sort((a, b) => a - b);
+          for (const i of [...pendingWaveRetries].reverse()) {
+            queue.unshift({ seg: segments[i]!, idx: i });
+          }
+          console.log(`[M3U8] 第 ${wavesUsed}/${MAX_RETRY_WAVES} 轮重试 ${pendingWaveRetries.length} 个失败分片...`);
+          pendingWaveRetries = [];
+        }
+
+        // 每轮都让出一次宏任务，保证浏览器能渲染/响应输入（微任务不会让 UI 刷新）
+        if (dispatched > 0 || inProgress.size > 0) {
+          idleRounds = 0;
+        } else if (++idleRounds > 100) {
+          await abortWriter();
+          task.status = 'error';
+          task.error = '下载停滞：长时间没有分片完成，任务已终止';
+          refresh();
+          return;
+        }
+        await delay(0);
       }
-
-      if (inProgress.size > 0) await Promise.race(inProgress);
-      await safeFlush();
-
-      // 主队列派发完毕且无在途请求：若存在失败分片且重试波未耗尽，发起下一轮重试
-      if (
-        queue.length === 0 &&
-        inProgress.size === 0 &&
-        pendingWaveRetries.length > 0 &&
-        wavesUsed < MAX_RETRY_WAVES
-      ) {
-        wavesUsed++;
-        pendingWaveRetries.sort((a, b) => a - b);
-        for (const i of pendingWaveRetries) queue.push({ seg: segments[i]!, idx: i });
-        console.log(`[M3U8] 第 ${wavesUsed}/${MAX_RETRY_WAVES} 轮重试 ${pendingWaveRetries.length} 个失败分片...`);
-        pendingWaveRetries = [];
-      }
+    } finally {
+      clearInterval(progressTicker);
     }
 
     // ========== 用户取消：中止写入并删除半成品 ==========
@@ -647,7 +718,10 @@ export function useDownloader() {
         lastError = error instanceof Error ? error : new Error(String(error));
         if (signal?.aborted) throw lastError;
         if (attempt < maxRetries - 1) {
-          await delay(300 * (attempt + 1)); // 指数退避
+          // 指数退避 + 随机抖动：主流 CDN（如 surrit）高并发下会随机返回 403 限流，
+          // 固定 300ms 退避容易反复撞在限流窗口里，抖动可避免同一批分片同时重试
+          const backoff = Math.min(6000, 600 * 2 ** attempt) + Math.random() * 400;
+          await delay(backoff);
         }
       }
     }
