@@ -115,6 +115,7 @@ export default {
       parsing: 'Menganalisis daftar putar M3U8...',
       merging: 'Menggabungkan {count} segmen...',
       segments: '{downloaded}/{total} segmen',
+      segmentsSkipped: '{count} segmen hilang dilewati (file sumber tidak tersedia; pemutaran bisa melompat)',
       completed: 'Terunduh: {filename}',
       savedChosen: 'Tersimpan ke folder terpilih "{dir}" (batas keamanan peramban, hanya nama folder yang ditampilkan)',
       savedDefault: 'Berkas tersimpan di folder unduhan bawaan peramban',

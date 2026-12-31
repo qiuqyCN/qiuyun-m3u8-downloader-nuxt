@@ -115,6 +115,7 @@ export default {
       parsing: 'M3U8 재생목록 분석 중...',
       merging: '{count}개 세그먼트 병합 중...',
       segments: '{downloaded}/{total} 세그먼트',
+      segmentsSkipped: '누락된 {count}개 세그먼트를 건너뛰었습니다 (원본 파일 없음, 재생이 끊길 수 있음)',
       completed: '다운로드 완료: {filename}',
       savedChosen: '선택한 폴더 "{dir}"에 저장되었습니다(브라우저 보안 제한으로 폴더 이름만 표시)',
       savedDefault: '파일이 브라우저 기본 다운로드 폴더에 저장되었습니다',

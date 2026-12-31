@@ -115,6 +115,7 @@ export default {
       parsing: 'M3U8-Playlist wird analysiert...',
       merging: '{count} Segmente werden zusammengeführt...',
       segments: '{downloaded}/{total} Segmente',
+      segmentsSkipped: '{count} fehlende(s) Segment(e) übersprungen (Quelldatei fehlt; Wiedergabe kann springen)',
       completed: 'Geladen: {filename}',
       savedChosen: 'Im ausgewählten Ordner „{dir}" gespeichert (Browser-Sicherheitslimit, nur Ordnername sichtbar)',
       savedDefault: 'Datei im Standard-Downloadordner des Browsers gespeichert',

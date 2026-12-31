@@ -115,6 +115,7 @@ export default {
       parsing: 'Analizowanie playlisty M3U8...',
       merging: 'Scalanie {count} segmentów...',
       segments: '{downloaded}/{total} segmentów',
+      segmentsSkipped: 'Pominięto {count} brakujących segmentów (brak pliku w źródle; odtwarzanie może przeskakiwać)',
       completed: 'Pobrano: {filename}',
       savedChosen: 'Zapisano w wybranym katalogu "{dir}" (limit bezpieczeństwa przeglądarki, wyświetlana jest tylko nazwa katalogu)',
       savedDefault: 'Plik zapisano w domyślnym katalogu pobierania przeglądarki',

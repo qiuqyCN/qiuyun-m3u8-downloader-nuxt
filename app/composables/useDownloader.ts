@@ -178,6 +178,10 @@ export function useDownloader() {
     const pending = new Map<number, ArrayBuffer>();
     const collected: (ArrayBuffer | null)[] = new Array(segments.length).fill(null);
     let nextWrite = 0;
+    // 源站确实缺片时允许少量缺失：缺失数 ≤ max(3, 总片数 0.5%) 则跳过缺口继续产出
+    const skipBudget = Math.max(3, Math.ceil(segments.length * 0.005));
+    const skippedIndexes: number[] = [];
+    task.segments.skipped = skippedIndexes;
 
     // TS → MP4 无损转封装（fMP4 源本身即 MP4，会自动跳过）
     const wantMp4 = options.convertToMp4 === true;
@@ -217,16 +221,21 @@ export function useDownloader() {
     // 不会错位写入），全部波次耗尽后仍有失败 → 整任务判失败，不产出残缺文件
     const MAX_RETRY_WAVES = 3;
     let pendingWaveRetries: number[] = [];
-    let wavesUsed = 0;
+    // 每个分片的重试轮次独立计数：避免某个分片早期耗尽轮次后，
+    // 导致后续只是偶发失败的分片被直接跳过（产生本可避免的缺口）
+    const retryCounts = new Map<number, number>();
 
     const commit = (idx: number, data: ArrayBuffer) => {
       if (streamMode) pending.set(idx, data);
       else collected[idx] = data;
     };
 
-    // 进度按「已处理分片数」计算：失败分片也算处理完，否则进度永远到不了 100%
+    // 进度按「已处理分片数」计算：失败/跳过的分片也算处理完，否则进度永远到不了 100%
     const updateProgress = () => {
-      const processed = task.segments.downloaded + task.segments.failed.length;
+      const processed =
+        task.segments.downloaded +
+        task.segments.failed.length +
+        (task.segments.skipped?.length ?? 0);
       task.progress = Math.round((processed / Math.max(1, task.segments.total)) * 100);
       task.updatedAt = Date.now();
     };
@@ -285,7 +294,13 @@ export function useDownloader() {
       // detectFormat 缓存：单次 flush 内只跑一次，同一条 m3u8 分片格式固定
       let cachedSegExt: string | null = null;
 
-      while (pending.has(nextWrite)) {
+      // 注意：被判为缺失跳过的分片不在 pending 里，必须在这里直接越过去，
+      // 否则写盘位置会永久停在该下标（后续分片全部堵在 pending 里，下载看似卡死）
+      while (pending.has(nextWrite) || skippedIndexes.includes(nextWrite)) {
+        if (!pending.has(nextWrite)) {
+          nextWrite++;
+          continue;
+        }
         const data = pending.get(nextWrite)!;
         pending.delete(nextWrite);
 
@@ -383,6 +398,39 @@ export function useDownloader() {
       }
     };
 
+    /**
+     * 重试波耗尽后仍失败的分片：缺失数在容忍阈值内 → 标记为跳过、推进写盘位置，返回 true；
+     * 超过阈值 → 返回 false（由调用方判失败）。
+     * TS 源跳 1 片通常只丢几秒画面；fMP4 每片带绝对 tfdt，播放器一般也能接上。
+     */
+    const trySkipFailed = (): boolean => {
+      const failed = task.segments.failed;
+      if (failed.length === 0) return true;
+      if (failed.length > skipBudget) return false;
+
+      for (const i of [...failed].sort((a, b) => a - b)) {
+        if (!skippedIndexes.includes(i)) skippedIndexes.push(i);
+      }
+      const skippedSet = new Set(skippedIndexes);
+      failed.length = 0;
+      pendingWaveRetries = [];
+
+      // 队列里可能还排着重试过的失败分片，剔除掉，避免反复请求必然 403 的地址
+      for (let k = queue.length - 1; k >= 0; k--) {
+        if (skippedSet.has(queue[k]!.idx)) queue.splice(k, 1);
+      }
+
+      // 越过连续被跳过的分片，让背压闸门重新放行后续分片
+      while (skippedSet.has(nextWrite)) nextWrite++;
+
+      console.warn(
+        `[M3U8] 跳过 ${skippedIndexes.length} 个缺失分片 [${skippedIndexes.join(', ')}]（容忍上限 ${skipBudget}）`,
+      );
+      updateProgress();
+      throttledRefresh();
+      return true;
+    };
+
     console.log(`[M3U8] 共 ${segments.length} 个媒体分片开始下载...`);
 
     // 进度心跳：即使单个分片耗时很长（大分片/慢源），UI 也每 500ms 刷新一次
@@ -454,24 +502,42 @@ export function useDownloader() {
         } else if (dispatched === 0) {
           // 既派发不了、又没有任何在途请求 —— 唯一可能是缺口分片失败，写盘无法推进。
           // 原实现在这里既不 await 也不退出，退化成微任务空转，主线程 100% 占用、页面直接卡死。
-          if (pendingWaveRetries.length > 0 && wavesUsed < MAX_RETRY_WAVES) {
-            wavesUsed++;
-            pendingWaveRetries.sort((a, b) => a - b);
+          const retryable = pendingWaveRetries.filter((i) => (retryCounts.get(i) ?? 0) < MAX_RETRY_WAVES);
+          if (retryable.length > 0) {
+            for (const i of retryable) retryCounts.set(i, (retryCounts.get(i) ?? 0) + 1);
+            retryable.sort((a, b) => a - b);
             // 插到队首：优先补上缺口，否则背压闸门会一直挡住后续分片
-            for (const i of [...pendingWaveRetries].reverse()) {
+            for (const i of [...retryable].reverse()) {
               queue.unshift({ seg: segments[i]!, idx: i });
             }
-            console.log(`[M3U8] 第 ${wavesUsed}/${MAX_RETRY_WAVES} 轮重试 ${pendingWaveRetries.length} 个失败分片（优先补缺口）...`);
+            console.log(`[M3U8] 重试 ${retryable.length} 个失败分片（优先补缺口）...`);
             pendingWaveRetries = [];
+          } else if (trySkipFailed()) {
+            // 缺失分片在容忍范围内：跳过缺口，继续写盘后续分片
+            await safeFlush();
           } else {
+            const list = [...task.segments.failed].sort((a, b) => a - b);
+            const shown = list.slice(0, 10).join(', ') + (list.length > 10 ? ` +${list.length - 10}` : '');
             await abortWriter();
             task.status = 'error';
-            task.error = `分片 #${nextWrite + 1} 下载失败，无法继续写入后续分片，任务已终止`;
+            task.error = t('home.tasks.segmentsFailed', { count: list.length, indexes: shown });
             task.updatedAt = Date.now();
             refresh();
-            console.error(`[M3U8] 无法越过分片 #${nextWrite} 的缺口，终止任务`);
+            console.error(`[M3U8] 无法越过分片 #${nextWrite} 的缺口，缺失 ${list.length} 个超过容忍上限 ${skipBudget}，终止任务`);
             return;
           }
+
+          // 防御：既无法重试、也无法推进写盘位置时，绝不允许无限空转
+          if (retryable.length === 0 && ++idleRounds > 200) {
+            await abortWriter();
+            task.status = 'error';
+            task.error = '下载停滞：分片缺口无法推进，任务已终止';
+            task.updatedAt = Date.now();
+            refresh();
+            console.error(`[M3U8] 下载停滞：分片 #${nextWrite} 缺口无法推进，终止任务`);
+            return;
+          }
+          if (retryable.length > 0) idleRounds = 0;
           await delay(0);
           continue;
         }
@@ -479,19 +545,17 @@ export function useDownloader() {
         await safeFlush();
 
         // 正常路径的重试波：主队列派发完且无在途请求
-        if (
-          queue.length === 0 &&
-          inProgress.size === 0 &&
-          pendingWaveRetries.length > 0 &&
-          wavesUsed < MAX_RETRY_WAVES
-        ) {
-          wavesUsed++;
-          pendingWaveRetries.sort((a, b) => a - b);
-          for (const i of [...pendingWaveRetries].reverse()) {
-            queue.unshift({ seg: segments[i]!, idx: i });
+        if (queue.length === 0 && inProgress.size === 0 && pendingWaveRetries.length > 0) {
+          const retryable = pendingWaveRetries.filter((i) => (retryCounts.get(i) ?? 0) < MAX_RETRY_WAVES);
+          if (retryable.length > 0) {
+            for (const i of retryable) retryCounts.set(i, (retryCounts.get(i) ?? 0) + 1);
+            retryable.sort((a, b) => a - b);
+            for (const i of [...retryable].reverse()) {
+              queue.unshift({ seg: segments[i]!, idx: i });
+            }
+            console.log(`[M3U8] 重试 ${retryable.length} 个失败分片...`);
+            pendingWaveRetries = [];
           }
-          console.log(`[M3U8] 第 ${wavesUsed}/${MAX_RETRY_WAVES} 轮重试 ${pendingWaveRetries.length} 个失败分片...`);
-          pendingWaveRetries = [];
         }
 
         // 每轮都让出一次宏任务，保证浏览器能渲染/响应输入（微任务不会让 UI 刷新）
@@ -519,8 +583,8 @@ export function useDownloader() {
       return;
     }
 
-    // ========== 失败终判：重试波耗尽后仍有失败分片 → 不合并，绝不产出残缺文件 ==========
-    if (task.segments.failed.length > 0) {
+    // ========== 失败终判：少量缺失（源站缺片）跳过并提示；超过容忍上限才判失败 ==========
+    if (!trySkipFailed()) {
       const list = [...task.segments.failed].sort((a, b) => a - b);
       const shown = list.slice(0, 10).join(', ') + (list.length > 10 ? ` +${list.length - 10}` : '');
       await abortWriter();

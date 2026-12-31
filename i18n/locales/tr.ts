@@ -115,6 +115,7 @@ export default {
       parsing: 'M3U8 çalma listesi ayrıştırılıyor...',
       merging: '{count} parça birleştiriliyor...',
       segments: '{downloaded}/{total} parça',
+      segmentsSkipped: '{count} eksik parça atlandı (kaynak dosya yok; oynatma atlayabilir)',
       completed: 'İndirildi: {filename}',
       savedChosen: 'Seçilen dizine kaydedildi "{dir}" (tarayıcı güvenlik sınırı, yalnızca dizin adı gösterilir)',
       savedDefault: 'Dosya tarayıcının varsayılan indirme dizinine kaydedildi',

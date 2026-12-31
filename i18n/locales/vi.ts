@@ -115,6 +115,7 @@ export default {
       parsing: 'Đang phân tích danh sách phát M3U8...',
       merging: 'Đang gộp {count} phân đoạn...',
       segments: '{downloaded}/{total} phân đoạn',
+      segmentsSkipped: 'Đã bỏ qua {count} phân đoạn bị thiếu (nguồn không có tệp; có thể bị nhảy hình)',
       completed: 'Đã tải: {filename}',
       savedChosen: 'Đã lưu vào thư mục đã chọn "{dir}" (giới hạn bảo mật trình duyệt, chỉ hiển thị tên thư mục)',
       savedDefault: 'Tệp được lưu vào thư mục tải xuống mặc định của trình duyệt',

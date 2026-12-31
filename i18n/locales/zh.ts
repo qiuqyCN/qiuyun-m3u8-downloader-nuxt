@@ -115,6 +115,7 @@
       parsing: '正在解析 M3U8 播放列表...',
       merging: '正在合并 {count} 个分片...',
       segments: '{downloaded}/{total} 分片',
+      segmentsSkipped: '已跳过 {count} 个缺失分片（源站缺少该文件，视频可能有短暂卡顿）',
       completed: '已下载: {filename}',
       savedChosen: '已保存到所选目录「{dir}」（浏览器安全限制，仅显示目录名）',
       savedDefault: '文件保存在浏览器默认下载目录',

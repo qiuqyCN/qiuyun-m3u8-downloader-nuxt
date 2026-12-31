@@ -115,6 +115,7 @@ export default {
       parsing: 'M3U8 プレイリストを解析中...',
       merging: '{count} 個のセグメントを結合中...',
       segments: '{downloaded}/{total} セグメント',
+      segmentsSkipped: '欠落した {count} 個のセグメントをスキップしました（配信元にファイルがありません。再生が飛ぶ場合があります）',
       completed: 'ダウンロード完了：{filename}',
       savedChosen: '選択したフォルダ「{dir}」に保存しました（ブラウザのセキュリティ制限によりフォルダ名のみ表示）',
       savedDefault: 'ファイルはブラウザの既定のダウンロードフォルダに保存されました',

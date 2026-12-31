@@ -115,6 +115,7 @@
       parsing: 'Parsing M3U8 playlist...',
       merging: 'Merging {count} segments...',
       segments: '{downloaded}/{total} segments',
+      segmentsSkipped: '{count} missing segment(s) skipped (source file unavailable; playback may jump)',
       completed: 'Downloaded: {filename}',
       savedChosen: 'Saved to selected directory "{dir}" (browser security limit, directory name only shown)',
       savedDefault: 'File saved to browser default download directory',

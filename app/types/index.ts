@@ -8,6 +8,8 @@ export interface DownloadTask {
     total: number;
     downloaded: number;
     failed: number[];
+    /** 最终失败但被容忍跳过的分片下标（源站缺失、少量缺失不阻断产出） */
+    skipped?: number[];
     startIndex: number;
   };
   speed: number;

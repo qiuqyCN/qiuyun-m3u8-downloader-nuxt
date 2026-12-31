@@ -115,6 +115,7 @@ export default {
       parsing: 'Analizando la lista de reproducción M3U8...',
       merging: 'Uniendo {count} segmentos...',
       segments: '{downloaded}/{total} segmentos',
+      segmentsSkipped: 'Se omitieron {count} fragmento(s) faltante(s) (el archivo de origen no está disponible; la reproducción puede saltar)',
       completed: 'Descargado: {filename}',
       savedChosen: 'Guardado en la carpeta seleccionada "{dir}" (límite de seguridad del navegador, solo se muestra el nombre de la carpeta)',
       savedDefault: 'Archivo guardado en la carpeta de descargas predeterminada del navegador',

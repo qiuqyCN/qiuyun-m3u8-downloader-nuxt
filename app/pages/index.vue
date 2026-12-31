@@ -450,6 +450,9 @@
                     {{ $t('home.tasks.segments', { downloaded: task.segments.downloaded, total: task.segments.total }) }}
                   </span>
                 </div>
+                <p v-if="task.segments.skipped?.length" class="mt-1 text-xs text-amber-500">
+                  {{ $t('home.tasks.segmentsSkipped', { count: task.segments.skipped.length }) }}
+                </p>
               </div>
 
               <!-- Actions -->

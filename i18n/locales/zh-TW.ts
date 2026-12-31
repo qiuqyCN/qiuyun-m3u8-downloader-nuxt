@@ -115,6 +115,7 @@ export default {
       parsing: '正在解析 M3U8 播放清單...',
       merging: '正在合併 {count} 個分片...',
       segments: '{downloaded}/{total} 分片',
+      segmentsSkipped: '已略過 {count} 個缺失分片（來源站缺少該檔案，影片可能有短暫卡頓）',
       completed: '已下載：{filename}',
       savedChosen: '已儲存到所選資料夾「{dir}」（瀏覽器安全限制，僅顯示資料夾名稱）',
       savedDefault: '檔案儲存在瀏覽器預設下載資料夾',

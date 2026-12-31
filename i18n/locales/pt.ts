@@ -115,6 +115,7 @@ export default {
       parsing: 'Analisando a playlist M3U8...',
       merging: 'Mesclando {count} segmentos...',
       segments: '{downloaded}/{total} segmentos',
+      segmentsSkipped: 'Ignorado(s) {count} segmento(s) ausente(s) (arquivo de origem indisponível; a reprodução pode falhar)',
       completed: 'Baixado: {filename}',
       savedChosen: 'Salvo na pasta selecionada "{dir}" (limite de segurança do navegador, apenas o nome da pasta é exibido)',
       savedDefault: 'Arquivo salvo na pasta de downloads padrão do navegador',
