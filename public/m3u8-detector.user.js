@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         秋云 M3U8 下载助手
 // @namespace    https://github.com/qiuqyCN/qiuyun-m3u8-downloader-nuxt
-// @version      1.0.8
+// @version      1.0.9
 // @description  自动检测网页 M3U8 视频并提供下载功能，配合秋云 M3U8 下载器使用
 // @author       Qiuyun
 // @match        *://*/*
@@ -94,8 +94,30 @@
     const DOWNLOADER_HOSTS = ["m3u8.qiuyun.dev", "localhost:3000", "127.0.0.1:3000"];
     const isDownloaderPage = DOWNLOADER_HOSTS.includes(location.host);
 
-    // 根据浏览器语言返回下载器页面的 i18n 路径前缀（与站点 prefix_except_default 策略一致，未匹配语言回退英文）
-    function getLocalePrefix() {
+    // 站点支持的语言前缀（与 nuxt.config.ts 的 locales 保持一致，默认中文 zh 无前缀）
+    const LOCALE_CODES = ["zh-TW", "en", "es", "pt", "ru", "id", "vi", "ja", "ko", "de", "fr", "tr", "it", "pl", "th"];
+
+    // 从路径中识别当前语言前缀（无前缀视为默认中文）
+    function detectLocaleFromPath(pathname) {
+        const seg = (pathname || "").split("/").filter(Boolean)[0] || "";
+        const matched = LOCALE_CODES.find(c => c.toLowerCase() === seg.toLowerCase());
+        return matched ? `/${matched}` : "";
+    }
+
+    // 下载器页面：记住用户当前选择的站点语言，后续跳转优先沿用
+    if (isDownloaderPage) {
+        mgmapi.setValue("qiuyun_locale", detectLocaleFromPath(location.pathname));
+    }
+
+    // 返回下载器页面的 i18n 路径前缀：
+    // 优先沿用用户在站点上选择过的语言，其次按浏览器语言匹配（与 prefix_except_default 策略一致），未匹配回退英文
+    async function getLocalePrefix() {
+        try {
+            const saved = await mgmapi.getValue("qiuyun_locale");
+            if (typeof saved === "string" && (saved === "" || LOCALE_CODES.some(c => `/${c}` === saved))) {
+                return saved;
+            }
+        } catch { /* 忽略读取失败 */ }
         const lang = (navigator.language || "").toLowerCase();
         if (lang.startsWith("zh-tw") || lang.startsWith("zh-hk") || lang.startsWith("zh-mo") || lang.includes("hant")) return "/zh-TW";
         if (lang.startsWith("zh")) return "";
@@ -284,18 +306,31 @@
 
     function getTopTitle() {
         return new Promise(resolve => {
-            window.addEventListener("message", async function l(e) {
-                if (typeof e.data === "string") {
-                    if (e.data.startsWith("qiuyun-title-name:")) {
-                        let name = e.data.slice("qiuyun-title-name:".length);
-                        await new Promise(r => setTimeout(r, 5));
-                        resolve(await mgmapi.getValue(name));
-                        mgmapi.deleteValue(name);
-                        window.removeEventListener("message", l);
-                    }
-                }
-            });
-            window.top.postMessage("qiuyun-get-title", "*");
+            let done = false;
+            let timer = null;
+            const finish = (value) => {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                window.removeEventListener("message", onMessage);
+                resolve(value || "");
+            };
+            const onMessage = async (e) => {
+                if (typeof e.data !== "string" || !e.data.startsWith("qiuyun-title-name:")) return;
+                const name = e.data.slice("qiuyun-title-name:".length);
+                await new Promise(r => setTimeout(r, 5));
+                const title = await mgmapi.getValue(name);
+                mgmapi.deleteValue(name);
+                finish(title);
+            };
+            // 顶层页面无响应时兜底，避免下载按钮一直卡住
+            timer = setTimeout(() => finish(document.title), 1500);
+            window.addEventListener("message", onMessage);
+            try {
+                window.top.postMessage("qiuyun-get-title", "*");
+            } catch {
+                finish(document.title);
+            }
         });
     }
 
@@ -625,9 +660,9 @@
                 url,
                 duration: duration > 0 ? `${Math.ceil(duration * 10 / 60) / 10} mins` : "未知",
                 async download() {
-                    const title = await getTopTitle();
+                    const [title, localePrefix] = await Promise.all([getTopTitle(), getLocalePrefix()]);
                     mgmapi.openInTab(
-                        `${DOWNLOADER_ORIGIN}${getLocalePrefix()}?${new URLSearchParams({
+                        `${DOWNLOADER_ORIGIN}${localePrefix}?${new URLSearchParams({
                             url: url.href,
                             referer: location.href,
                             title: title || "",
@@ -745,9 +780,9 @@
         div.querySelector(".download-btn").addEventListener("click", async () => {
             const select = div.querySelector(`#${selectId}`);
             const selectedUrl = select.value;
-            const title = await getTopTitle();
+            const [title, localePrefix] = await Promise.all([getTopTitle(), getLocalePrefix()]);
             mgmapi.openInTab(
-                `${DOWNLOADER_ORIGIN}${getLocalePrefix()}?${new URLSearchParams({
+                `${DOWNLOADER_ORIGIN}${localePrefix}?${new URLSearchParams({
                     url: selectedUrl,
                     referer: location.href,
                     title: title || "",
